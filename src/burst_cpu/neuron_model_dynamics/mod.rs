@@ -72,7 +72,7 @@ where
         neuron_scratch:&mut NM::NeuronDataScratch,
         neuron_variance:&mut NM::NeuronDataVariance,
         // Reads what the neuron did up to the burst before, as far back as its model or anything else asked for. Empty if nothing
-        // asked (`RayonNeuronModel::spike_train_bursts`). A model that does not call it pays nothing for it
+        // asked (`RayonNeuronModel::fire_history`). A model that does not call it pays nothing for it
         spike_train: impl FnOnce() -> SpikeTrain<'train>,
         // For anything left to chance
         random: NeuronRandom,

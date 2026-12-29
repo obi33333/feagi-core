@@ -9,6 +9,7 @@ use crate::burst_cpu::parallel_burst_engines::rayon_engine::connectome::{
 };
 use crate::burst_cpu::parallel_burst_engines::rayon_engine::firing::RayonFiring;
 use crate::burst_cpu::shared_structs::{NeuronInputSlots, PerNeuronUbiquitousFlags};
+use crate::burst_cpu::spike_train::FireHistory;
 #[cfg(feature = "allow-reshape-edits")]
 use super::area_resize::visualization_bytes;
 #[cfg(feature = "allow-reshape-edits")]
@@ -197,6 +198,12 @@ pub(super) fn bytes_per_spike_train(bursts: usize) -> usize {
     bursts.div_ceil(BURSTS_PER_WORD) * core::mem::size_of::<u32>()
 }
 
+/// What is kept of the fires of one neuron: its spike train and its counted runs (`fire_runs.rs`)
+pub(super) fn bytes_per_fire_history(history: FireHistory) -> usize {
+    let counts = if history.is_counted { history.run_spacing } else { 0 };
+    bytes_per_spike_train(history.train_bursts) + counts * core::mem::size_of::<u32>()
+}
+
 pub(super) fn bytes_of_cortical_table_element<FIQ: FeagiIndexQuantization>() -> usize {
     // And its count of neurons that fired (`firing.rs`)
     core::mem::size_of::<RayonTableCorticalElement<FIQ>>() + core::mem::size_of::<FIQ::NeuronIndexCountQuant>()
@@ -209,14 +216,14 @@ pub(super) fn bytes_of_bundle_table_element<FIQ: FeagiIndexQuantization>() -> us
 /// What adding an area of neuron model `NM` takes, with its places in the tables where no free one is there to reuse
 pub(super) fn bytes_of_new_area<FIQ: FeagiIndexQuantization, NM: RayonNeuronModel>(
     neurons: usize,
-    spike_train_bursts: usize,
+    fire_history: FireHistory,
     visualization_kind: RayonVisualizedAreaKind,
     has_free_area_slot: bool,
     has_free_model_area_slot: bool,
 ) -> Estimate {
     let mut needed = Estimate::of(0)
         .items(neurons, bytes_per_neuron::<FIQ, NM>())
-        .items(neurons, bytes_per_spike_train(spike_train_bursts))
+        .items(neurons, bytes_per_fire_history(fire_history))
         .bytes(RayonFiring::<FIQ>::bytes_of_groups(neurons))
         .bytes(RayonPhase3Visualization::<FIQ>::bytes_of_area(neurons, visualization_kind));
     if !has_free_area_slot {
@@ -282,7 +289,7 @@ impl<FIQ: FeagiIndexQuantization> RayonConnectomeAllocator<FIQ> {
         data: &RayonConnectome<FIQ>,
     ) -> Result<(), ConnectomeReshapeError<FIQ>> {
         let neurons = with_neurogenesis!(neurogenesis, neurogenesis, NM => {
-            neurons_and_bursts::<FIQ, NM>(neurogenesis).ok_or(ConnectomeReshapeError::UnknownFailure)?.0
+            neurons_and_history::<FIQ, NM>(neurogenesis).ok_or(ConnectomeReshapeError::UnknownFailure)?.0
         });
         indexed.areas += 1;
         indexed.neurons = indexed.neurons.saturating_add(neurons);
@@ -329,8 +336,8 @@ impl<FIQ: FeagiIndexQuantization> RayonConnectomeAllocator<FIQ> {
         let has_free_area_slot = new_areas(false) < self.number_free_area_slots();
         let has_free_model_area_slot = new_areas(true) < self.number_free_model_area_slots(kind);
         Ok(with_neurogenesis!(neurogenesis, neurogenesis, NM => {
-            let (neurons, spike_train_bursts) = neurons_and_bursts::<FIQ, NM>(neurogenesis).ok_or(ConnectomeReshapeError::UnknownFailure)?;
-            bytes_of_new_area::<FIQ, NM>(neurons, spike_train_bursts, Self::visualization_kind(kind), has_free_area_slot, has_free_model_area_slot)
+            let (neurons, fire_history) = neurons_and_history::<FIQ, NM>(neurogenesis).ok_or(ConnectomeReshapeError::UnknownFailure)?;
+            bytes_of_new_area::<FIQ, NM>(neurons, fire_history, Self::visualization_kind(kind), has_free_area_slot, has_free_model_area_slot)
         }))
     }
 
@@ -360,7 +367,7 @@ impl<FIQ: FeagiIndexQuantization> RayonConnectomeAllocator<FIQ> {
             if new_neurons > 0 {
                 needed = needed
                     .items(neurons, neuron_bytes)
-                    .items(neurons, bytes_per_spike_train(data.firing.spike_train_bursts(&room.area)))
+                    .items(neurons, bytes_per_fire_history(data.firing.history(&room.area)))
                     .bytes(RayonFiring::<FIQ>::bytes_of_groups(neurons))
                     .bytes(RayonPhase3Visualization::<FIQ>::bytes_of_area(
                         neurons,
@@ -425,13 +432,13 @@ fn resized_to<FIQ: FeagiIndexQuantization>(earlier: &[RoomStep<FIQ>], area: Engi
     })
 }
 
-/// The neurons the area will have and how far back its neuron model looks at their fires. None if the neurogenesis is not sound
+/// The neurons the area will have and what its neuron model needs of their fires. None if the neurogenesis is not sound
 #[cfg(feature = "allow-reshape-edits")]
-fn neurons_and_bursts<FIQ: FeagiIndexQuantization, NM: RayonNeuronModel>(
+fn neurons_and_history<FIQ: FeagiIndexQuantization, NM: RayonNeuronModel>(
     neurogenesis: &NeurogenesisStorageOrGenerator<FIQ, NM>,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, FireHistory)> {
     let layout = checked_layout(neurogenesis)?;
-    Some((layout.get_number_neurons_to_allocate_for().quant_to_usize(), NM::spike_train_bursts(properties_of(neurogenesis))))
+    Some((layout.get_number_neurons_to_allocate_for().quant_to_usize(), NM::fire_history(properties_of(neurogenesis))))
 }
 
 #[cfg(all(test, feature = "allow-reshape-edits"))]

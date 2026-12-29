@@ -1,7 +1,9 @@
 //! The firing phase, right after neuron dynamics: visualization, spike trains and area activity, in groups of 32 neurons of one area.
 //! Spike trains are kept only for areas that asked, in whole words of 32 bursts, as far back as the longest ask.
 
+use crate::burst_cpu::parallel_burst_engines::rayon_engine::fire_runs::FireRuns;
 use crate::burst_cpu::shared_structs::PerNeuronUbiquitousFlags;
+use crate::burst_cpu::spike_train::FireHistory;
 use crate::connectome_basis::neuron_models::model_basis::wrapped_indexing::{EngineCorticalIndex, EngineNeuronIndex};
 use crate::connectome_basis::quantization_levels::FeagiIndexQuantization;
 use crate::connectome_basis::spike_train::{SpikeTrain, BURSTS_PER_WORD as WORD_BURSTS};
@@ -66,6 +68,8 @@ pub struct RayonFiring<FIQ: FeagiIndexQuantization> {
     train_places: Vec<Option<SpikeTrainPlace>>,
     /// Area after area, without gaps
     train_words: QuantIndexedVector<SpikeTrainWordIndex<u64>, u32>,
+    /// The fires in a row, for areas with a long fire limit
+    runs: FireRuns,
 }
 
 impl<FIQ: FeagiIndexQuantization> Default for RayonFiring<FIQ> {
@@ -76,6 +80,7 @@ impl<FIQ: FeagiIndexQuantization> Default for RayonFiring<FIQ> {
             activity: vec![],
             train_places: vec![],
             train_words: QuantIndexedVector::default(),
+            runs: FireRuns::default(),
         }
     }
 }
@@ -155,6 +160,7 @@ impl<FIQ: FeagiIndexQuantization> RayonFiring<FIQ> {
             *place = None;
             self.lay_out_trains(self.train_places.clone());
         }
+        self.runs.remove(area.quant_to_usize());
         if let Some(activity) = self.activity.get_mut(area.quant_to_usize()) {
             *activity = FIQ::NeuronIndexCountQuant::QUANT_ZERO;
         }
@@ -181,11 +187,34 @@ impl<FIQ: FeagiIndexQuantization> RayonFiring<FIQ> {
         if self.train_places.len() <= index {
             self.train_places.resize(index + 1, None);
         }
-        if bursts > self.spike_train_bursts(&area) {
+        if words_per_neuron > 0 && self.train_places[index].is_none() {
+            // The first trains of an area go to the end, so that a brain with many areas doesn't move all trains for each
+            let words = self.train_words.store_mut();
+            self.train_places[index] = Some(SpikeTrainPlace { first_word: words.len(), words_per_neuron, neurons });
+            words.resize(words.len() + neurons * words_per_neuron, 0);
+        } else if bursts > self.spike_train_bursts(&area) {
             let mut places = self.train_places.clone();
             places[index] = Some(SpikeTrainPlace { first_word: 0, words_per_neuron, neurons });
             self.lay_out_trains(places);
         }
+    }
+
+    /// Keeps what a neuron model needs of the fires of its area. Trains only get longer. Only between bursts
+    pub(super) fn keep_history(&mut self, area: EngineCorticalIndex<FIQ::CorticalAreaIndexCountQuant>, neurons: usize, history: FireHistory) {
+        if history.train_bursts > 0 {
+            self.keep_spike_trains(area, neurons, history.train_bursts);
+        }
+        let mut runs = core::mem::take(&mut self.runs);
+        // Counts that are there and still fit stay, also for a limit that a train would be long enough for: they know the fires until now
+        let is_counted = history.is_counted || runs.spacing(area.quant_to_usize()) == history.run_spacing;
+        runs.keep(area.quant_to_usize(), neurons, if is_counted { history.run_spacing } else { 0 }, |neuron| self.spike_train_or_empty(&area, neuron));
+        self.runs = runs;
+    }
+
+    /// What is kept of the fires of an area
+    pub(super) fn history(&self, area: &EngineCorticalIndex<FIQ::CorticalAreaIndexCountQuant>) -> FireHistory {
+        let run_spacing = self.runs.spacing(area.quant_to_usize());
+        FireHistory { train_bursts: self.spike_train_bursts(area), run_spacing, is_counted: run_spacing > 0 }
     }
 
     /// Has the spike trains of an area say that none of its neurons ever fired. Does nothing for an area without. Only between bursts
@@ -195,6 +224,7 @@ impl<FIQ: FeagiIndexQuantization> RayonFiring<FIQ> {
             let words = place.first_word..place.first_word + place.neurons * place.words_per_neuron;
             self.train_words.store_mut()[words].fill(0);
         }
+        self.runs.silence(area.quant_to_usize());
     }
 
     /// Puts the trains of all areas next to each other again, taking over what each neuron's train held
@@ -229,12 +259,13 @@ impl<FIQ: FeagiIndexQuantization> RayonFiring<FIQ> {
         Some(group * NEURONS_PER_GROUP + words[group].trailing_zeros() as usize)
     }
 
-    /// What the phase holds, in bytes: groups, who fired in each, the activity of each area and the words of the spike trains
+    /// What the phase holds, in bytes: groups, who fired in each, the activity of each area, the words of the spike trains and the counted runs
     pub(super) fn bytes_held(&self) -> usize {
         self.groups.len() * core::mem::size_of::<NeuronGroup<FIQ>>()
             + self.fired.len() * core::mem::size_of::<u32>()
             + self.activity.len() * core::mem::size_of::<FIQ::NeuronIndexCountQuant>()
             + self.train_words.len() * core::mem::size_of::<u32>()
+            + self.runs.bytes_held()
     }
 
     /// What a new area of `neurons` neurons adds in groups and the words of who fired
@@ -258,10 +289,11 @@ impl<FIQ: FeagiIndexQuantization> RayonFiring<FIQ> {
     /// The spike train of a neuron, by its index in its area, or an empty one if nothing asked for trains of its area.
     /// The neuron dynamics read their own through this
     pub(super) fn spike_train_or_empty(&self, area: &EngineCorticalIndex<FIQ::CorticalAreaIndexCountQuant>, neuron: usize) -> SpikeTrain<'_> {
-        match self.train_places.get(area.quant_to_usize()).copied().flatten() {
+        let train = match self.train_places.get(area.quant_to_usize()).copied().flatten() {
             Some(place) => SpikeTrain::new(&self.train_words.store()[place.first_word + neuron * place.words_per_neuron..][..place.words_per_neuron]),
             None => SpikeTrain::new(&[]),
-        }
+        };
+        train.with_run(self.runs.run(area.quant_to_usize(), neuron))
     }
 
     /// Empties one neuron's spike train so a successor doesn't read as fired; no-op without trains.
@@ -388,6 +420,11 @@ impl<FIQ: FeagiIndexQuantization> RayonFiring<FIQ> {
                 }
             },
         );
+        let fired = self.fired.store().as_slice();
+        self.runs.record(|area, neurons| {
+            let first = first_group_of(&EngineCorticalIndex::quant_from_usize_unchecked(area)).quant_to_usize();
+            &fired[first..first + neurons.div_ceil(NEURONS_PER_GROUP)]
+        });
     }
 }
 

@@ -463,6 +463,58 @@ fn a_memory_area_asks_for_no_train_of_its_own() {
 
 //endregion
 
+//region Limits that are counted
+
+/// A limit takes as much memory as any other, however long it is. A train for this one took 7,500 bytes per neuron
+#[test]
+fn a_limit_of_60000_takes_one_count_per_neuron() {
+    let bytes = |most_fires| {
+        let mut engine = new_engine();
+        add_limited(&mut engine, Limit { rest: 0, pause: 0, most_fires });
+        engine.rayon_data.firing.bytes_held()
+    };
+    assert_eq!(bytes(60_000) - bytes(0), NEURONS * 4);
+    assert_eq!(bytes(60_000), bytes(200));
+}
+
+/// Going from a train to a count and back while the engine runs, no neuron forgets its fires. Changing the rest starts the count again,
+/// as it does with a train, whose fires are then the wrong number of bursts apart
+#[test]
+fn a_changed_limit_goes_on_from_the_fires_until_then() {
+    let limit = |most_fires| Limit { rest: 0, pause: 0, most_fires };
+    let mut engine = new_engine();
+    let areas = add_limited(&mut engine, limit(100));
+    // The input reaches it one burst late. 21 fires, then 200 minus 21, a rest, and 30 more
+    assert_eq!(run_driven(&mut engine, areas, 22, |_, _| {}), format!("_{}", "1".repeat(21)));
+    edit_limit(&mut engine, areas.1, limit(200));
+    assert!(engine.rayon_data.firing.history(&areas.1).is_counted);
+    assert_eq!(run_driven(&mut engine, areas, 210, |_, _| {}), format!("{}_{}", "1".repeat(179), "1".repeat(30)));
+    edit_limit(&mut engine, areas.1, limit(40));
+    assert_eq!(run_driven(&mut engine, areas, 20, |_, _| {}), format!("{}_{}", "1".repeat(10), "1".repeat(9)));
+    edit_limit(&mut engine, areas.1, limit(0));
+    assert!(!engine.rayon_data.firing.history(&areas.1).is_counted);
+}
+
+/// Limits of which each side of the border between train and count is one, against the count kept before
+#[test]
+fn limits_at_the_border_between_train_and_count() {
+    let mut limits = vec![];
+    for (most_fires, rest) in [(32, 9), (33, 3), (33, 2), (128, 0), (129, 0), (65, 1), (64, 1)] {
+        for pause in [0, 2] {
+            limits.push(Limit { rest, pause, most_fires });
+        }
+    }
+    let mut inputs = vec![vec![true; 900]; limits.len()];
+    // Gaps, so that some runs start again
+    inputs.iter_mut().step_by(2).for_each(|input| input[500] = false);
+    let expected = on_threads(1, || check_against_counted_before(&limits, &inputs));
+    for threads in [2, 8] {
+        assert_eq!(on_threads(threads, || check_against_counted_before(&limits, &inputs)), expected, "{threads} threads");
+    }
+}
+
+//endregion
+
 //region Against the count kept before
 
 /// Every mix of limit (word edges included), rest and pause, on inputs by chance with gaps, on 1, 2 and 8 threads
@@ -516,7 +568,7 @@ fn limits_at_the_edges_of_words() {
     }
 }
 
-/// A limit of 1,600, as in six genomes from 2026: a train of 50 words
+/// A limit of 1,600, as in six genomes from 2026: counted, as a train would take 50 words
 #[test]
 fn a_limit_of_1600() {
     let limits = [
@@ -543,7 +595,8 @@ fn a_limit_of_1600() {
         let patterns = check_against_counted_before(&limits, &inputs);
         let mut engine = new_engine();
         let (_, limited) = add_limited(&mut engine, limits[0]);
-        assert_eq!(engine.rayon_data.firing.spike_train_bursts(&limited), 1_600);
+        let history = engine.rayon_data.firing.history(&limited);
+        assert_eq!((history.train_bursts, history.is_counted), (0, true));
         patterns
     });
     assert_eq!(

@@ -7,7 +7,8 @@ use crate::burst_cpu::parallel_burst_engines::rayon_engine::connectome::{
 };
 use crate::burst_cpu::parallel_burst_engines::rayon_engine::firing::RayonFiring;
 use crate::burst_cpu::parallel_burst_engines::rayon_engine::mapping_allocator::{fits, number_neurons};
-use crate::burst_cpu::parallel_burst_engines::rayon_engine::memory_limit::{bytes_per_neuron, bytes_per_spike_train, Estimate};
+use crate::burst_cpu::parallel_burst_engines::rayon_engine::memory_limit::{bytes_per_fire_history, bytes_per_neuron, Estimate};
+use crate::burst_cpu::spike_train::FireHistory;
 use crate::burst_basis::connectome_reshaping::{
     ConnectomeReshapeError, ConnectomeReshapeResultantCorticalAreaResize, ConnectomeReshapeResultantVisualizationMoved, ConnectomeReshapeStep,
     ConnectomeReshapeStepCorticalAreaResize, ConnectomeReshapeStepHandler,
@@ -101,10 +102,10 @@ impl<FIQ: FeagiIndexQuantization> RayonConnectomeAllocator<FIQ> {
             return Err(ConnectomeReshapeError::ResizeOtherNeuronModel(area));
         }
         let old_neurons = number_neurons(details);
-        let (new_neurons, neuron_bytes, model_bursts) = with_neurogenesis!(&neurogenesis, neurogenesis, NM => {
+        let (new_neurons, neuron_bytes, model_history) = with_neurogenesis!(&neurogenesis, neurogenesis, NM => {
             let layout = checked_layout(neurogenesis).ok_or(ConnectomeReshapeError::ResizeInvalidNeurogenesis(area))?;
             let neurons = layout.get_number_neurons_to_allocate_for().quant_to_usize();
-            (neurons, bytes_per_neuron::<FIQ, NM>(), NM::spike_train_bursts(properties_of(neurogenesis)))
+            (neurons, bytes_per_neuron::<FIQ, NM>(), NM::fire_history(properties_of(neurogenesis)))
         });
         let neurons_elsewhere = data.phase_2_neuron_dynamics.neuron_indexes_dynamics.len() - old_neurons;
         let visualization_elsewhere = data.phase_3_visualization.number_bytes() - visualization_bytes::<FIQ>(old_neurons);
@@ -113,20 +114,20 @@ impl<FIQ: FeagiIndexQuantization> RayonConnectomeAllocator<FIQ> {
         {
             return Err(ConnectomeReshapeError::ResizeTooManyNeurons(area));
         }
-        // As long as they were, or as the neuron model needs with its new properties
-        let old_spike_bursts = data.firing.spike_train_bursts(&area);
-        let spike_bursts = old_spike_bursts.max(model_bursts);
+        // Spike trains as long as they were, or as the neuron model needs with its new properties
+        let old_history = data.firing.history(&area);
+        let new_history = FireHistory { train_bursts: old_history.train_bursts.max(model_history.train_bursts), ..model_history };
         // The old neurons are gone before the new ones are written, so only the new ones count. What an area takes by its number of neurons:
-        let area_bytes = |neurons, bursts| {
+        let area_bytes = |neurons, history| {
             Estimate::of(0)
                 .items(neurons, neuron_bytes)
                 .bytes(visualization_bytes::<FIQ>(neurons))
                 .bytes(RayonFiring::<FIQ>::bytes_of_groups(neurons))
-                .items(neurons, bytes_per_spike_train(bursts))
+                .items(neurons, bytes_per_fire_history(history))
         };
         data.estimate_held()
-            .less(area_bytes(old_neurons, old_spike_bursts))
-            .plus(area_bytes(new_neurons, spike_bursts))
+            .less(area_bytes(old_neurons, old_history))
+            .plus(area_bytes(new_neurons, new_history))
             .check::<FIQ>(self.most_bytes())?;
         //endregion
 
@@ -139,9 +140,7 @@ impl<FIQ: FeagiIndexQuantization> RayonConnectomeAllocator<FIQ> {
         let (freed_start, freed_bytes) = self.cut_neurons(area, &details, data)?;
         let new_start = with_neurogenesis!(neurogenesis, neurogenesis, NM => self.place_resized::<NM>(area, kind, neurogenesis, details, data))?;
         // The new neurons have fired never, so the trains the area had come back silent
-        if spike_bursts > 0 {
-            data.firing.keep_spike_trains(area, new_neurons, spike_bursts);
-        }
+        data.firing.keep_history(area, new_neurons, new_history);
         // Nothing is on its way to the new neurons. What the area sent stays in the rings of the areas it sent to, and arrives as usual
         data.drop_delayed_inputs_of(area);
 

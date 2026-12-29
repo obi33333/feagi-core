@@ -4,6 +4,7 @@ pub(in crate::burst_cpu) mod leak_regulation;
 
 use crate::burst_cpu::neuron_model_dynamics::{add_signals, CPUParallelNeuronDynamics, NeuronCPUAreaState, NeuronCPUParallelDynamics};
 use crate::burst_cpu::shared_structs::NeuronRandom;
+use crate::burst_cpu::spike_train::FireHistory;
 use crate::burst_cpu::modulator_dynamics::{ModulatorList, ModulatorSignal};
 use crate::burst_basis::neuron_io::NeuronSignal;
 use crate::connectome_basis::modulation::ModulatorKind;
@@ -138,7 +139,7 @@ where
             charge >= firing_threshold && (firing_threshold_limit == CorticalAreaNeuronPotential::QUANT_ZERO || charge <= firing_threshold_limit);
 
         if is_within_firing_window {
-            // The fires in a row come from the spike train, which ends with the burst before. Fires forced by
+            // The fires in a row come from the spike train or the engine's count, which end with the burst before. Fires forced by
             // stimulation or replay are in it, so they count too
             let fire_limit = area_state.fire_spacing.map(|spacing| FireLimit { spacing, most_fires: cortical_properties.consecutive_fire_count_max });
             let fires_in_a_row = fire_limit.map_or(NM::FireCount::QUANT_ZERO, |limit| crate::burst_cpu::spike_train::fires_in_a_row(spike_train, limit.spacing, limit.most_fires));
@@ -294,6 +295,22 @@ pub fn spike_train_bursts<NM: NMFeagiLegacyTrait>(cortical_properties: &NMFeagiL
     let most_fires = cortical_properties.consecutive_fire_count_max.quant_to_usize();
     let of_fire_limit = fire_spacing::<NM>(cortical_properties).map_or(0, |spacing| (spacing.quant_to_f32() as usize).saturating_mul(most_fires));
     of_fire_limit.max(usize::from(cortical_properties.homeostat.is_some()))
+}
+
+/// The longest fire limit that is read from a spike train, in fires and in bursts. Above both, the fires in a row are counted instead: a
+/// train as long as the limit takes a bit per burst, and all of it moves on in every burst
+const MOST_FIRES_IN_TRAIN: usize = 32;
+const MOST_FIRE_LIMIT_BURSTS_IN_TRAIN: usize = 128;
+
+/// What the engine keeps of the fires of a neuron of the legacy model
+pub fn fire_history<NM: NMFeagiLegacyTrait>(cortical_properties: &NMFeagiLegacyDataCorticalProperties<NM>) -> FireHistory {
+    let most_fires = cortical_properties.consecutive_fire_count_max.quant_to_usize();
+    let spacing = fire_spacing::<NM>(cortical_properties).map_or(0, |spacing| spacing.quant_to_f32() as usize);
+    if most_fires > MOST_FIRES_IN_TRAIN && spacing.saturating_mul(most_fires) > MOST_FIRE_LIMIT_BURSTS_IN_TRAIN {
+        FireHistory { train_bursts: usize::from(cortical_properties.homeostat.is_some()), run_spacing: spacing, is_counted: true }
+    } else {
+        FireHistory { train_bursts: spike_train_bursts(cortical_properties), run_spacing: spacing, is_counted: false }
+    }
 }
 
 /// An area's fire limit as read from a spike train: at most `most_fires` fires in a row, `spacing` bursts apart

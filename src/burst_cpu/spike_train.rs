@@ -15,12 +15,26 @@ pub fn fired_within(train: SpikeTrain<'_>, window: usize) -> bool {
     words.iter().take(whole).any(|word| *word != 0) || (rest > 0 && words.get(whole).is_some_and(|word| word & ((1u32 << rest) - 1) != 0))
 }
 
+/// What an engine has to keep of the fires of each neuron of an area
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FireHistory {
+    /// How many bursts back its spike train reaches. 0 for no train
+    pub train_bursts: usize,
+    /// How many bursts apart the fires in a row are. 0 without a fire limit
+    pub run_spacing: usize,
+    /// If its fires in a row are counted, for a limit too long to read from a train
+    pub is_counted: bool,
+}
+
 /// How many fires exactly `spacing` bursts apart end here, looking back from the burst after the newest; stops at a gap or `at_most`.
-/// `spacing` is at least 1.
+/// `spacing` is at least 1. If the engine counted them, that is the answer.
 pub fn fires_in_a_row<P: QuantizedDecimalTrait, C: QuantizedUnsignedIntegerTrait>(train: SpikeTrain<'_>, spacing: P, at_most: C) -> C {
     // A whole number of bursts, and no train reaches further than 32 bits count
     let spacing = spacing.quant_to_f32() as u32;
     let at_most = u32::try_from(at_most.quant_to_u64_unchecked()).unwrap_or(u32::MAX);
+    if let Some(run) = train.run() {
+        return C::from_quantization_unchecked(run.min(at_most));
+    }
     debug_assert!(spacing >= 1, "fires are at least one burst apart");
     debug_assert!(u64::from(spacing) * u64::from(at_most) <= u64::from(train.bursts()), "a train is kept for as far back as anyone asked");
     if spacing == 1 {

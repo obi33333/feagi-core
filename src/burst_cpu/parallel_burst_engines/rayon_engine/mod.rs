@@ -41,6 +41,7 @@ mod delayed_inputs;
 mod neuron_io;
 mod kept_charges;
 mod firing;
+mod fire_runs;
 mod fire_record;
 mod neuron_inspection;
 #[cfg(all(test, feature = "allow-reshape-edits"))]

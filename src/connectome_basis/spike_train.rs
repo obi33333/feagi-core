@@ -8,11 +8,22 @@ pub const BURSTS_PER_WORD: u32 = u32::BITS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpikeTrain<'a> {
     words: &'a [u32],
+    run: Option<u32>,
 }
 
 impl<'a> SpikeTrain<'a> {
     pub const fn new(words: &'a [u32]) -> Self {
-        Self { words }
+        Self { words, run: None }
+    }
+
+    /// The same train, with the fires in a row that an engine counted instead of keeping a train that reaches that far back
+    pub const fn with_run(self, run: Option<u32>) -> Self {
+        Self { words: self.words, run }
+    }
+
+    /// The fires in a row, one fire spacing apart, that lead up to the coming burst. None if they have to be read from the train
+    pub const fn run(&self) -> Option<u32> {
+        self.run
     }
 
     /// Its words, the newest bursts first

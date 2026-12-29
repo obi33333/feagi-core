@@ -9,6 +9,7 @@ use crate::burst_cpu::synapse_cpu_parallel_dynamics::plasticity::{
 };
 use super::measurements::BurstMeasurements;
 use crate::burst_cpu::shared_structs::{CorticalAreaUbiquitousFlags, InverseOutgoingConnectionCount, NeuronInputSlotIndex, NeuronInputSlots, NeuronRandom, PerNeuronUbiquitousFlags, SeededRandom};
+use crate::burst_cpu::spike_train::FireHistory;
 use crate::burst_basis::connectome_editing::EngineConnectomeData;
 use super::kept_charges::AreasWithCharges;
 use super::modulation::{scale_output, RayonModulation};
@@ -1575,16 +1576,16 @@ pub trait RayonNeuronModel: NeuronCPUAreaState {
         data: &RayonDataCorticalModelCollection<FIQ>,
     ) -> &QuantIndexedVector<NeuronModelCorticalQuantIndex<FIQ::CorticalAreaIndexCountQuant>, RayonDataCorticalModelElement<Self>>;
 
-    /// How many bursts back a neuron of this model looks at what it did itself, for these properties. The engine keeps
-    /// spike trains that long for its area and passes each neuron its own. 0 for models that don't look back
-    fn spike_train_bursts(_cortical_properties: &Self::CorticalDataProperties) -> usize {
-        0
+    /// What a neuron of this model has to know of its own fires, for these properties. The engine keeps that for its area and passes each
+    /// neuron its own. Nothing for models that don't look back
+    fn fire_history(_cortical_properties: &Self::CorticalDataProperties) -> FireHistory {
+        FireHistory::default()
     }
 }
 
-/// `[function]` after a model names what answers `spike_train_bursts` for it
+/// `[function]` after a model names what answers `fire_history` for it
 macro_rules! impl_rayon_neuron_model {
-    ($($nm:ty => $field:ident $([$spike_train_bursts:path])?),* $(,)?) => {
+    ($($nm:ty => $field:ident $([$fire_history:path])?),* $(,)?) => {
         $(
             impl RayonNeuronModel for $nm {
                 fn collections_mut<FIQ: FeagiIndexQuantization>(data: &mut RayonConnectome<FIQ>) -> RayonNeuronModelCollectionsMut<'_, FIQ, Self> {
@@ -1608,8 +1609,8 @@ macro_rules! impl_rayon_neuron_model {
                 }
 
                 $(
-                    fn spike_train_bursts(cortical_properties: &Self::CorticalDataProperties) -> usize {
-                        $spike_train_bursts(cortical_properties)
+                    fn fire_history(cortical_properties: &Self::CorticalDataProperties) -> FireHistory {
+                        $fire_history(cortical_properties)
                     }
                 )?
 
@@ -1786,7 +1787,7 @@ impl_rayon_neuron_model!(
     NMExclusivePowerQuantFloat64 => exclusive_power_float_64,
     NMFeagiSimpleQuantStandard32Bit => feagi_simple_32_bit,
     NMFeagiAdvancedQuantStandard32Bit => feagi_advanced_32_bit,
-    NMFeagiLegacyQuantStandard32Bit => feagi_legacy_32_bit [crate::burst_cpu::neuron_model_dynamics::feagi_legacy::spike_train_bursts],
+    NMFeagiLegacyQuantStandard32Bit => feagi_legacy_32_bit [crate::burst_cpu::neuron_model_dynamics::feagi_legacy::fire_history],
     NMFeagiLegacyMemoryQuantStandard32Bit => feagi_legacy_memory_32_bit,
 );
 
